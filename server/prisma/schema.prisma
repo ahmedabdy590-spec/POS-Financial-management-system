@@ -1,0 +1,240 @@
+// Hufan POS - database schema
+// Money is always Decimal(12,2). Never use Float for prices or totals.
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum Role {
+  OWNER
+  MANAGER
+  CASHIER
+}
+
+enum SaleStatus {
+  COMPLETED
+  VOIDED
+}
+
+enum PaymentMethod {
+  CASH
+  CARD
+  MOBILE_MONEY
+}
+
+enum MovementType {
+  PURCHASE // stock received
+  SALE // stock sold (negative)
+  ADJUSTMENT // manual correction (+/-)
+  RETURN // customer return (positive)
+  VOID // sale voided, stock restored (positive)
+}
+
+enum CashSessionStatus {
+  OPEN
+  CLOSED
+}
+
+model User {
+  id           String   @id @default(uuid())
+  name         String
+  email        String   @unique
+  passwordHash String
+  role         Role     @default(CASHIER)
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  sales              Sale[]              @relation("SaleCreatedBy")
+  voidedSales        Sale[]              @relation("SaleVoidedBy")
+  expenses           Expense[]
+  inventoryMovements InventoryMovement[]
+  openedSessions     CashSession[]       @relation("SessionOpenedBy")
+  closedSessions     CashSession[]       @relation("SessionClosedBy")
+}
+
+model Category {
+  id        String    @id @default(uuid())
+  name      String    @unique
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  products  Product[]
+}
+
+model Product {
+  id            String   @id @default(uuid())
+  sku           String   @unique
+  barcode       String?  @unique
+  name          String
+  description   String?
+  /// Selling price per unit. Includes VAT when PRICES_INCLUDE_TAX=true.
+  price         Decimal  @db.Decimal(12, 2)
+  /// What one unit cost the store.
+  cost          Decimal  @db.Decimal(12, 2)
+  stock         Int      @default(0)
+  lowStockLevel Int      @default(5)
+  isActive      Boolean  @default(true)
+  categoryId    String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  category  Category?           @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  saleItems SaleItem[]
+  movements InventoryMovement[]
+
+  @@index([name])
+  @@index([categoryId])
+}
+
+model Customer {
+  id        String   @id @default(uuid())
+  name      String
+  phone     String?  @unique
+  email     String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  sales     Sale[]
+}
+
+model Sale {
+  id             String     @id @default(uuid())
+  /// Human-friendly receipt number (shown as HUF-000123).
+  number         Int        @unique @default(autoincrement())
+  /// Sent by the till so a double-click cannot create two sales.
+  idempotencyKey String     @unique
+  status         SaleStatus @default(COMPLETED)
+  currency       String
+  taxRate        Decimal    @db.Decimal(5, 4)
+  pricesIncludeTax Boolean
+  /// Sum of line totals after line discounts.
+  subtotal       Decimal    @db.Decimal(12, 2)
+  /// Whole-sale discount.
+  discount       Decimal    @db.Decimal(12, 2)
+  /// VAT contained in (or added to) the total.
+  taxAmount      Decimal    @db.Decimal(12, 2)
+  /// What the customer pays.
+  total          Decimal    @db.Decimal(12, 2)
+  amountPaid     Decimal    @db.Decimal(12, 2)
+  changeDue      Decimal    @db.Decimal(12, 2)
+  createdById    String
+  customerId     String?
+  cashSessionId  String?
+  voidedAt       DateTime?
+  voidedById     String?
+  voidReason     String?
+  createdAt      DateTime   @default(now())
+  updatedAt      DateTime   @updatedAt
+
+  createdBy   User                @relation("SaleCreatedBy", fields: [createdById], references: [id])
+  voidedBy    User?               @relation("SaleVoidedBy", fields: [voidedById], references: [id])
+  customer    Customer?           @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  cashSession CashSession?        @relation(fields: [cashSessionId], references: [id])
+  items       SaleItem[]
+  payments    Payment[]
+  movements   InventoryMovement[]
+
+  @@index([createdAt])
+  @@index([status])
+}
+
+model SaleItem {
+  id           String  @id @default(uuid())
+  saleId       String
+  productId    String
+  /// Snapshots: copied from the product at the time of sale.
+  productName  String
+  sku          String
+  unitPrice    Decimal @db.Decimal(12, 2)
+  unitCost     Decimal @db.Decimal(12, 2)
+  quantity     Int
+  lineDiscount Decimal @db.Decimal(12, 2)
+  lineTotal    Decimal @db.Decimal(12, 2)
+
+  sale    Sale    @relation(fields: [saleId], references: [id], onDelete: Cascade)
+  product Product @relation(fields: [productId], references: [id])
+
+  @@index([saleId])
+  @@index([productId])
+}
+
+/// Only the method, amount and an optional reference (e.g. M-Pesa code).
+/// Card numbers, CVVs and mobile-money PINs are never stored.
+model Payment {
+  id        String        @id @default(uuid())
+  saleId    String
+  method    PaymentMethod
+  amount    Decimal       @db.Decimal(12, 2)
+  reference String?
+  createdAt DateTime      @default(now())
+
+  sale Sale @relation(fields: [saleId], references: [id], onDelete: Cascade)
+
+  @@index([saleId])
+}
+
+model Expense {
+  id            String   @id @default(uuid())
+  category      String
+  description   String?
+  amount        Decimal  @db.Decimal(12, 2)
+  spentAt       DateTime @default(now())
+  /// Cash taken out of the till during a cash session.
+  paidFromTill  Boolean  @default(false)
+  cashSessionId String?
+  createdById   String
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  createdBy   User         @relation(fields: [createdById], references: [id])
+  cashSession CashSession? @relation(fields: [cashSessionId], references: [id])
+
+  @@index([spentAt])
+}
+
+/// Stock-change ledger: every change to Product.stock writes one row.
+model InventoryMovement {
+  id        String       @id @default(uuid())
+  productId String
+  type      MovementType
+  /// Signed change: negative for stock going out.
+  quantity  Int
+  reason    String?
+  saleId    String?
+  userId    String
+  createdAt DateTime     @default(now())
+
+  product Product @relation(fields: [productId], references: [id])
+  sale    Sale?   @relation(fields: [saleId], references: [id])
+  user    User    @relation(fields: [userId], references: [id])
+
+  @@index([productId, createdAt])
+}
+
+model CashSession {
+  id           String            @id @default(uuid())
+  status       CashSessionStatus @default(OPEN)
+  openingFloat Decimal           @db.Decimal(12, 2)
+  openedById   String
+  openedAt     DateTime          @default(now())
+  closedById   String?
+  closedAt     DateTime?
+  expectedCash Decimal?          @db.Decimal(12, 2)
+  countedCash  Decimal?          @db.Decimal(12, 2)
+  /// countedCash - expectedCash (negative = short).
+  variance     Decimal?          @db.Decimal(12, 2)
+  notes        String?
+
+  openedBy User      @relation("SessionOpenedBy", fields: [openedById], references: [id])
+  closedBy User?     @relation("SessionClosedBy", fields: [closedById], references: [id])
+  sales    Sale[]
+  expenses Expense[]
+
+  @@index([openedById, status])
+}

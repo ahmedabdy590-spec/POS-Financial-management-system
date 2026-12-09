@@ -19,3 +19,7 @@ Thumbs.db
 # Editor
 .vscode/*
 !.vscode/extensions.json
+
+# Generated Prisma client (rebuilt by 'prisma generate')
+server/src/generated/
+*.tsbuildinfo
