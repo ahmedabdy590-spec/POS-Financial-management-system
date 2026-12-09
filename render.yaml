@@ -1,0 +1,31 @@
+# Render Blueprint for the Hufan POS API.
+# Secrets are NOT stored here: Render asks for DATABASE_URL when you create the service.
+services:
+  - type: web
+    name: hufan-pos-api
+    runtime: node
+    rootDir: server
+    plan: free
+    buildCommand: npm ci && npm run build
+    # Applies any new migrations to Neon, then starts the API.
+    startCommand: npx prisma migrate deploy && node dist/main.js
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "24"
+      - key: DATABASE_URL
+        sync: false # paste your Neon connection string in the Render dashboard
+      - key: JWT_SECRET
+        generateValue: true # Render creates a long random secret
+      - key: JWT_EXPIRES_IN
+        value: 8h
+      - key: CORS_ORIGIN
+        sync: false # your Vercel URL, e.g. https://hufan-pos.vercel.app
+      - key: STORE_NAME
+        value: Hufan AI & Robotics Store
+      - key: CURRENCY
+        value: KES
+      - key: TAX_RATE
+        value: "0.16"
+      - key: PRICES_INCLUDE_TAX
+        value: "true"
