@@ -7,8 +7,8 @@ services:
     rootDir: server
     plan: free
     buildCommand: npm ci && npm run build
-    # Applies any new migrations to Neon, then starts the API.
-    startCommand: npx prisma migrate deploy && node dist/main.js
+    # Applies new migrations to Neon, adds demo data (safe to repeat), then starts the API.
+    startCommand: npx prisma migrate deploy && npx prisma db seed && node dist/main.js
     healthCheckPath: /health
     envVars:
       - key: NODE_VERSION
@@ -29,3 +29,8 @@ services:
         value: "0.16"
       - key: PRICES_INCLUDE_TAX
         value: "true"
+      # First owner account, created by the seed on start. Remove both after your first sign-in.
+      - key: SEED_OWNER_EMAIL
+        sync: false
+      - key: SEED_OWNER_PASSWORD
+        sync: false
