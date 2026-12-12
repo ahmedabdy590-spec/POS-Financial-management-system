@@ -23,7 +23,7 @@ const NAV: { to: string; label: string; icon: string; roles?: Role[] }[] = [
 export function Brand() {
   return (
     <div className="brand">
-      <img className="brand-mark" src="/hufan-shield.png" alt="" aria-hidden />
+      <img className="brand-mark" src="/hufan-mark.png" alt="" aria-hidden />
       <span>
         <strong>HUFAN</strong>
         <small>AI &amp; Robotics · POS</small>
