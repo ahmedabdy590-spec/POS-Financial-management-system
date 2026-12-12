@@ -11,8 +11,13 @@ const NAV: { to: string; label: string; icon: string; roles?: Role[] }[] = [
   { to: '/sales', label: 'Sales history', icon: '≡' },
   { to: '/cash', label: 'Cash session', icon: '◎' },
   { to: '/products', label: 'Products', icon: '⬡' },
+  { to: '/customers', label: 'Customers', icon: '☺' },
+  { to: '/purchasing', label: 'Purchasing', icon: '⇲', roles: ['OWNER', 'MANAGER'] },
+  { to: '/promotions', label: 'Promotions', icon: '%', roles: ['OWNER', 'MANAGER'] },
   { to: '/expenses', label: 'Expenses', icon: '↯', roles: ['OWNER', 'MANAGER'] },
+  { to: '/accounting', label: 'Accounting', icon: '⚖', roles: ['OWNER', 'MANAGER'] },
   { to: '/users', label: 'Staff', icon: '⚇', roles: ['OWNER'] },
+  { to: '/audit', label: 'Audit trail', icon: '⌕', roles: ['OWNER'] },
 ];
 
 export function Brand() {

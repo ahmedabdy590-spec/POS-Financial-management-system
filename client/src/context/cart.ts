@@ -10,11 +10,23 @@ export interface CartLine {
   unitPrice: string;
   stock: number;
   quantity: number;
+  taxExempt?: boolean;
+}
+
+export interface CartCustomer {
+  id: string;
+  name: string;
+  storeCredit: string;
+  balance: string;
+  creditLimit: string;
+  loyaltyPoints: number;
 }
 
 export interface CartState {
   lines: CartLine[];
   discount: string;
+  customer: CartCustomer | null;
+  promoCode: string;
   /** New random key per checkout attempt: stops a double click making two sales. */
   idempotencyKey: string;
 }
@@ -24,21 +36,38 @@ export type CartAction =
   | { type: 'setQty'; productId: string; quantity: number }
   | { type: 'remove'; productId: string }
   | { type: 'setDiscount'; discount: string }
+  | { type: 'setCustomer'; customer: CartCustomer | null }
+  | { type: 'setPromo'; code: string }
+  | { type: 'restore'; saved: Partial<CartState> }
   | { type: 'clear' };
 
 export const CART_KEY = 'hufan-pos-cart';
 
-export const emptyCart = (): CartState => ({ lines: [], discount: '', idempotencyKey: crypto.randomUUID() });
+export const emptyCart = (): CartState => ({
+  lines: [],
+  discount: '',
+  customer: null,
+  promoCode: '',
+  idempotencyKey: crypto.randomUUID(),
+});
 
 export function loadCart(): CartState {
   try {
     const saved = JSON.parse(localStorage.getItem(CART_KEY) ?? '');
-    if (Array.isArray(saved?.lines)) return { ...emptyCart(), lines: saved.lines, discount: saved.discount ?? '' };
+    if (Array.isArray(saved?.lines)) return cartReducer(emptyCart(), { type: 'restore', saved });
   } catch {
     /* no saved cart */
   }
   return emptyCart();
 }
+
+/** What gets saved locally or parked as a held cart. */
+export const cartSnapshot = (s: CartState) => ({
+  lines: s.lines,
+  discount: s.discount,
+  customer: s.customer,
+  promoCode: s.promoCode,
+});
 
 export function cartReducer(state: CartState, action: CartAction): CartState {
   switch (action.type) {
@@ -56,7 +85,10 @@ export function cartReducer(state: CartState, action: CartAction): CartState {
       if (p.stock < 1) return state;
       return {
         ...state,
-        lines: [...state.lines, { productId: p.id, name: p.name, sku: p.sku, unitPrice: p.price, stock: p.stock, quantity: 1 }],
+        lines: [
+          ...state.lines,
+          { productId: p.id, name: p.name, sku: p.sku, unitPrice: p.price, stock: p.stock, quantity: 1, taxExempt: p.taxExempt },
+        ],
       };
     }
     case 'setQty':
@@ -70,20 +102,46 @@ export function cartReducer(state: CartState, action: CartAction): CartState {
       return { ...state, lines: state.lines.filter((l) => l.productId !== action.productId) };
     case 'setDiscount':
       return { ...state, discount: action.discount };
+    case 'setCustomer':
+      return { ...state, customer: action.customer };
+    case 'setPromo':
+      return { ...state, promoCode: action.code.trim().toUpperCase() };
+    case 'restore':
+      return {
+        ...emptyCart(),
+        lines: Array.isArray(action.saved.lines) ? action.saved.lines : [],
+        discount: action.saved.discount ?? '',
+        customer: action.saved.customer ?? null,
+        promoCode: action.saved.promoCode ?? '',
+      };
     case 'clear':
       return emptyCart();
   }
 }
 
-/** Preview only, in whole cents. The receipt shows the server's figures. */
-export function cartPreview(state: CartState, taxRate: string, pricesIncludeTax: boolean) {
+/**
+ * Preview only, in whole cents. The receipt shows the server's figures.
+ * VAT is charged only on taxable lines; the discount is shared out in proportion.
+ */
+export function cartPreview(state: CartState, taxRate: string, pricesIncludeTax: boolean, promoCents = 0) {
   const subtotal = state.lines.reduce((sum, l) => sum + toCents(l.unitPrice) * l.quantity, 0);
-  const discount = Math.min(state.discount ? toCents(state.discount) : 0, subtotal);
+  const taxable = state.lines.filter((l) => !l.taxExempt).reduce((sum, l) => sum + toCents(l.unitPrice) * l.quantity, 0);
+  const manual = Math.min(state.discount ? toCents(state.discount) : 0, subtotal);
+  const promo = Math.min(promoCents, subtotal - manual);
+  const discount = manual + promo;
   const after = subtotal - discount;
+  const taxableAfter = taxable - (subtotal ? Math.round((discount * taxable) / subtotal) : 0);
   const rateBp = toCents(taxRate) * 100; // 0.16 -> 1600 basis points
   const tax = pricesIncludeTax
-    ? Math.round((after * rateBp) / (10000 + rateBp))
-    : Math.round((after * rateBp) / 10000);
+    ? Math.round((taxableAfter * rateBp) / (10000 + rateBp))
+    : Math.round((taxableAfter * rateBp) / 10000);
   const total = pricesIncludeTax ? after : after + tax;
-  return { subtotal: fromCents(subtotal), discount: fromCents(discount), tax: fromCents(tax), total: fromCents(total) };
+  return {
+    subtotal: fromCents(subtotal),
+    manualDiscount: fromCents(manual),
+    promoDiscount: fromCents(promo),
+    discount: fromCents(discount),
+    tax: fromCents(tax),
+    total: fromCents(total),
+  };
 }

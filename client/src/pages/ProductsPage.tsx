@@ -4,13 +4,13 @@ import { Empty, ErrorBanner, Modal, PageHeader, Spinner, useAsync } from '../com
 import { useAuth } from '../context/AuthContext';
 import { api, qs } from '../lib/api';
 import { formatMoney } from '../lib/format';
-import type { Category, Product } from '../lib/types';
+import type { Category, Product, Supplier } from '../lib/types';
 
 type FormState = {
   sku: string; name: string; barcode: string; price: string; cost: string;
-  stock: string; lowStockLevel: string; categoryId: string;
+  stock: string; lowStockLevel: string; categoryId: string; supplierId: string; taxExempt: boolean;
 };
-const blank: FormState = { sku: '', name: '', barcode: '', price: '', cost: '', stock: '0', lowStockLevel: '5', categoryId: '' };
+const blank: FormState = { sku: '', name: '', barcode: '', price: '', cost: '', stock: '0', lowStockLevel: '5', categoryId: '', supplierId: '', taxExempt: false };
 
 export function ProductsPage() {
   const { hasRole } = useAuth();
@@ -24,6 +24,7 @@ export function ProductsPage() {
   const [newCategory, setNewCategory] = useState('');
 
   const categories = useAsync(() => api<Category[]>('/categories'), []);
+  const suppliers = useAsync(() => (canEdit ? api<Supplier[]>('/purchasing/suppliers') : Promise.resolve([])), [canEdit]);
   const products = useAsync(
     () => api<Product[]>(`/products${qs({ search: search.trim(), categoryId, lowStock: lowStock || undefined, includeInactive: canEdit || undefined })}`),
     [search, categoryId, lowStock, canEdit],
@@ -76,7 +77,7 @@ export function ProductsPage() {
             <tbody>
               {products.data?.map((p) => (
                 <tr key={p.id} className={p.isActive ? '' : 'inactive'}>
-                  <td><strong>{p.name}</strong><br /><small className="muted">{p.sku}{p.isActive ? '' : ' · inactive'}</small></td>
+                  <td><strong>{p.name}</strong><br /><small className="muted">{p.sku}{p.taxExempt ? ' · VAT exempt' : ''}{p.supplier ? ` · ${p.supplier.name}` : ''}{p.isActive ? '' : ' · inactive'}</small></td>
                   <td>{p.category?.name ?? '—'}</td>
                   <td className="num">{formatMoney(p.price)}</td>
                   {canEdit && <td className="num">{formatMoney(p.cost)}</td>}
@@ -97,6 +98,7 @@ export function ProductsPage() {
         <ProductForm
           product={editing === 'new' ? null : editing}
           categories={categories.data ?? []}
+          suppliers={suppliers.data ?? []}
           onClose={() => setEditing(null)}
           onSaved={() => { setEditing(null); products.reload(); }}
         />
@@ -108,10 +110,10 @@ export function ProductsPage() {
   );
 }
 
-function ProductForm({ product, categories, onClose, onSaved }: { product: Product | null; categories: Category[]; onClose: () => void; onSaved: () => void }) {
+function ProductForm({ product, categories, suppliers, onClose, onSaved }: { product: Product | null; categories: Category[]; suppliers: Supplier[]; onClose: () => void; onSaved: () => void }) {
   const [form, setForm] = useState<FormState>(
     product
-      ? { sku: product.sku, name: product.name, barcode: product.barcode ?? '', price: product.price, cost: product.cost, stock: String(product.stock), lowStockLevel: String(product.lowStockLevel), categoryId: product.categoryId ?? '' }
+      ? { sku: product.sku, name: product.name, barcode: product.barcode ?? '', price: product.price, cost: product.cost, stock: String(product.stock), lowStockLevel: String(product.lowStockLevel), categoryId: product.categoryId ?? '', supplierId: product.supplierId ?? '', taxExempt: product.taxExempt }
       : blank,
   );
   const [error, setError] = useState<string | null>(null);
@@ -127,6 +129,8 @@ function ProductForm({ product, categories, onClose, onSaved }: { product: Produ
       lowStockLevel: Number(form.lowStockLevel),
       ...(form.barcode.trim() ? { barcode: form.barcode.trim() } : {}),
       ...(form.categoryId ? { categoryId: form.categoryId } : {}),
+      ...(form.supplierId ? { supplierId: form.supplierId } : {}),
+      taxExempt: form.taxExempt,
     };
     try {
       if (product) await api(`/products/${product.id}`, { method: 'PATCH', body });
@@ -156,7 +160,7 @@ function ProductForm({ product, categories, onClose, onSaved }: { product: Produ
         <label>Name<input value={form.name} onChange={set('name')} required minLength={2} /></label>
         <div className="grid-2">
           <label>Selling price (VAT incl.)<input inputMode="decimal" pattern="\d+(\.\d{1,2})?" value={form.price} onChange={set('price')} required /></label>
-          <label>Cost price<input inputMode="decimal" pattern="\d+(\.\d{1,2})?" value={form.cost} onChange={set('cost')} required /></label>
+          <label>Cost price (excl. VAT)<input inputMode="decimal" pattern="\d+(\.\d{1,2})?" value={form.cost} onChange={set('cost')} required disabled={!!product && product.stock > 0} title={product && product.stock > 0 ? 'Average cost updates from goods received notes' : undefined} /></label>
         </div>
         <div className="grid-2">
           {!product && <label>Opening stock<input type="number" min={0} value={form.stock} onChange={set('stock')} /></label>}
@@ -168,7 +172,19 @@ function ProductForm({ product, categories, onClose, onSaved }: { product: Produ
             </select>
           </label>
         </div>
-        {product && <p className="muted small">To change stock, use the Stock button so every change is recorded.</p>}
+        <div className="grid-2">
+          <label>Main supplier
+            <select value={form.supplierId} onChange={set('supplierId')}>
+              <option value="">None</option>
+              {suppliers.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+            </select>
+          </label>
+          <label className="check">
+            <input type="checkbox" checked={form.taxExempt} onChange={(e) => setForm({ ...form, taxExempt: e.target.checked })} />
+            VAT exempt / zero-rated
+          </label>
+        </div>
+        {product && <p className="muted small">Stock arrives through Purchasing (goods received). Use Stock here only for count corrections and damage. Cost is the weighted average from deliveries.</p>}
         <div className="row">
           <button className="btn btn-primary" disabled={busy}>{busy ? 'Saving…' : 'Save'}</button>
           {product && <button type="button" className="btn btn-ghost" onClick={toggleActive}>{product.isActive ? 'Deactivate' : 'Reactivate'}</button>}
@@ -179,7 +195,7 @@ function ProductForm({ product, categories, onClose, onSaved }: { product: Produ
 }
 
 function StockForm({ product, onClose, onSaved }: { product: Product; onClose: () => void; onSaved: () => void }) {
-  const [type, setType] = useState<'PURCHASE' | 'ADJUSTMENT' | 'RETURN'>('PURCHASE');
+  const type = 'ADJUSTMENT';
   const [quantity, setQuantity] = useState('');
   const [reason, setReason] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -199,15 +215,9 @@ function StockForm({ product, onClose, onSaved }: { product: Product; onClose: (
       <form className="form" onSubmit={submit}>
         <p className="muted">Current stock: <strong>{product.stock}</strong></p>
         <ErrorBanner error={error} />
-        <label>Type
-          <select value={type} onChange={(e) => setType(e.target.value as typeof type)}>
-            <option value="PURCHASE">Stock received (+)</option>
-            <option value="RETURN">Customer return (+)</option>
-            <option value="ADJUSTMENT">Count correction (+ or −)</option>
-          </select>
-        </label>
-        <label>Quantity{type === 'ADJUSTMENT' ? ' (use − to remove)' : ''}<input type="number" value={quantity} onChange={(e) => setQuantity(e.target.value)} required /></label>
-        <label>Reason<input value={reason} onChange={(e) => setReason(e.target.value)} required minLength={3} placeholder="e.g. Supplier delivery #42" /></label>
+        <p className="muted small">Count corrections only: + for stock found, − for lost or damaged. It is posted to the ledger at average cost. Deliveries go through Purchasing, returns through Sales.</p>
+        <label>Quantity (use − to remove)<input type="number" value={quantity} onChange={(e) => setQuantity(e.target.value)} required /></label>
+        <label>Reason<input value={reason} onChange={(e) => setReason(e.target.value)} required minLength={3} placeholder="e.g. Stock take 12 Dec / dropped and broken" /></label>
         <button className="btn btn-primary">Record</button>
       </form>
     </Modal>

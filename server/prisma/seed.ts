@@ -56,6 +56,14 @@ async function main() {
     categoryIds.set(name, c.id);
   }
 
+  // Once the books have started, new demo stock must be posted too (Inventory vs Opening Balance Equity).
+  // Before that, the API backfills the ledger from stock on its first start.
+  const booksStarted = (await prisma.journalEntry.count()) > 0;
+  const [inventoryAcc, equityAcc] = await Promise.all([
+    prisma.account.findUnique({ where: { code: '1200' } }),
+    prisma.account.findUnique({ where: { code: '3900' } }),
+  ]);
+
   let created = 0;
   for (const [sku, name, category, price, cost, stock] of products) {
     const exists = await prisma.product.findUnique({ where: { sku } });
@@ -65,8 +73,25 @@ async function main() {
     });
     if (owner && stock > 0) {
       await prisma.inventoryMovement.create({
-        data: { productId: product.id, type: MovementType.PURCHASE, quantity: stock, reason: 'Demo opening stock', userId: owner.id },
+        data: { productId: product.id, type: MovementType.PURCHASE, quantity: stock, unitCost: cost, reason: 'Demo opening stock', userId: owner.id },
       });
+      if (booksStarted && inventoryAcc && equityAcc) {
+        const value = (Number(cost) * stock).toFixed(2);
+        await prisma.journalEntry.create({
+          data: {
+            source: 'OPENING_STOCK',
+            sourceId: product.id,
+            memo: `Opening stock: ${name}`,
+            createdById: owner.id,
+            lines: {
+              create: [
+                { accountId: inventoryAcc.id, debit: value, credit: '0' },
+                { accountId: equityAcc.id, debit: '0', credit: value },
+              ],
+            },
+          },
+        });
+      }
     }
     created++;
   }

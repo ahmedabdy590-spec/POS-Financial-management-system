@@ -1,10 +1,10 @@
-import { Fragment, useEffect, useMemo, useReducer, useState } from 'react';
+import { Fragment, useEffect, useMemo, useReducer, useRef, useState, type KeyboardEvent } from 'react';
 import { Link } from 'react-router-dom';
 import { Empty, ErrorBanner, Modal, PageHeader, Spinner, useAsync } from '../components/ui';
-import { CART_KEY, cartPreview, cartReducer, loadCart } from '../context/cart';
+import { CART_KEY, cartPreview, cartReducer, cartSnapshot, loadCart, type CartCustomer } from '../context/cart';
 import { api, qs } from '../lib/api';
 import { formatDate, formatMoney, fromCents, methodLabel, toCents } from '../lib/format';
-import type { CashSession, Category, PaymentMethod, Product, Sale, Settings } from '../lib/types';
+import type { CashSession, Category, Customer, HeldCart, PaymentMethod, Product, Sale, Settings } from '../lib/types';
 
 interface PayLine {
   method: PaymentMethod;
@@ -12,37 +12,118 @@ interface PayLine {
   reference: string;
 }
 
+const newPay = (method: PaymentMethod = 'CASH'): PayLine => ({ method, amount: '', reference: '' });
+const REF_HINT: Partial<Record<PaymentMethod, string>> = {
+  MOBILE_MONEY: 'M-Pesa code',
+  CARD: 'Slip no.',
+  BANK_TRANSFER: 'Bank ref.',
+};
+
 export function PosPage() {
   const [cart, dispatch] = useReducer(cartReducer, undefined, loadCart);
   const [search, setSearch] = useState('');
   const [categoryId, setCategoryId] = useState('');
-  const [payments, setPayments] = useState<PayLine[]>([{ method: 'CASH', amount: '', reference: '' }]);
+  const [payments, setPayments] = useState<PayLine[]>([newPay()]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [receipt, setReceipt] = useState<Sale | null>(null);
+  const [promo, setPromo] = useState<{ code: string; cents: number; error?: string } | null>(null);
+  const [promoInput, setPromoInput] = useState(cart.promoCode);
+  const [showHeld, setShowHeld] = useState(false);
+  const searchRef = useRef<HTMLInputElement>(null);
 
   const settings = useAsync(() => api<Settings>('/settings'), []);
   const session = useAsync(() => api<{ session: CashSession | null }>('/cash-sessions/current'), []);
   const categories = useAsync(() => api<Category[]>('/categories'), []);
+  const held = useAsync(() => api<HeldCart[]>('/held-carts'), []);
   const products = useAsync(
     () => api<Product[]>(`/products${qs({ search: search.trim(), categoryId })}`),
     [search, categoryId],
   );
 
   useEffect(() => {
-    localStorage.setItem(CART_KEY, JSON.stringify({ lines: cart.lines, discount: cart.discount }));
+    localStorage.setItem(CART_KEY, JSON.stringify(cartSnapshot(cart)));
   }, [cart]);
 
   const currency = settings.data?.currency ?? 'KES';
-  const preview = useMemo(
-    () => cartPreview(cart, settings.data?.taxRate ?? '0.16', settings.data?.pricesIncludeTax ?? true),
-    [cart, settings.data],
-  );
+  const rate = settings.data?.taxRate ?? '0.16';
+  const incl = settings.data?.pricesIncludeTax ?? true;
+  const base = useMemo(() => cartPreview(cart, rate, incl), [cart, rate, incl]);
+
+  // Re-check the promo code whenever the cart value changes: the server decides the discount.
+  useEffect(() => {
+    if (!cart.promoCode) {
+      setPromo(null);
+      return;
+    }
+    if (toCents(base.subtotal) <= 0) return;
+    let live = true;
+    api<{ discount: string }>('/promotions/check', { method: 'POST', body: { code: cart.promoCode, subtotal: base.subtotal } })
+      .then((r) => live && setPromo({ code: cart.promoCode, cents: toCents(r.discount) }))
+      .catch((e: Error) => live && setPromo({ code: cart.promoCode, cents: 0, error: e.message }));
+    return () => {
+      live = false;
+    };
+  }, [cart.promoCode, base.subtotal]);
+
+  const preview = useMemo(() => cartPreview(cart, rate, incl, promo?.error ? 0 : (promo?.cents ?? 0)), [cart, rate, incl, promo]);
   const paid = payments.reduce((s, p) => s + (p.amount ? toCents(p.amount) : 0), 0);
   const remaining = toCents(preview.total) - paid;
+  const methods: PaymentMethod[] = ['CASH', 'MOBILE_MONEY', 'CARD', 'BANK_TRANSFER', ...(cart.customer ? (['STORE_CREDIT', 'ACCOUNT'] as const) : [])];
 
   const setPay = (i: number, patch: Partial<PayLine>) =>
     setPayments(payments.map((p, idx) => (idx === i ? { ...p, ...patch } : p)));
+
+  /** Scanner or keyboard: Enter adds an exact barcode/SKU match, or the only result. */
+  const onSearchKey = async (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key !== 'Enter' || !search.trim()) return;
+    e.preventDefault();
+    const term = search.trim().toLowerCase();
+    const found = await api<Product[]>(`/products${qs({ search: search.trim() })}`).catch(() => []);
+    const exact = found.find((p) => p.barcode?.toLowerCase() === term || p.sku.toLowerCase() === term);
+    const pick = exact ?? (found.length === 1 ? found[0] : undefined);
+    if (pick && pick.stock > 0) {
+      dispatch({ type: 'add', product: pick });
+      setSearch('');
+      setNotice(`Added ${pick.name}`);
+    } else if (pick) setNotice(`${pick.name} is out of stock`);
+    else setNotice(found.length ? 'Several matches: tap the right product' : 'No product with that code');
+  };
+
+  const hold = async () => {
+    const label = prompt('Name this cart so you can find it later (e.g. "Man in red jacket")', cart.customer?.name ?? '');
+    if (!label?.trim()) return;
+    try {
+      await api('/held-carts', { method: 'POST', body: { label: label.trim(), payload: cartSnapshot(cart) } });
+      dispatch({ type: 'clear' });
+      setPromoInput('');
+      setPayments([newPay()]);
+      held.reload();
+      setNotice(`Cart "${label.trim()}" is on hold`);
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+
+  const resume = async (h: HeldCart) => {
+    if (cart.lines.length && !confirm('Replace the current cart with this held cart?')) return;
+    const taken = await api<HeldCart>(`/held-carts/${h.id}`, { method: 'DELETE' }).catch((e: Error) => {
+      setError(e.message);
+      return null;
+    });
+    if (!taken) return;
+    dispatch({ type: 'restore', saved: taken.payload as never });
+    setPromoInput((taken.payload as { promoCode?: string }).promoCode ?? '');
+    setShowHeld(false);
+    held.reload();
+  };
+
+  const discard = async (h: HeldCart) => {
+    if (!confirm(`Discard held cart "${h.label}"?`)) return;
+    await api(`/held-carts/${h.id}`, { method: 'DELETE' }).catch(() => undefined);
+    held.reload();
+  };
 
   const checkout = async () => {
     setBusy(true);
@@ -54,6 +135,8 @@ export function PosPage() {
           idempotencyKey: cart.idempotencyKey, // same key on retry = no duplicate sale
           items: cart.lines.map((l) => ({ productId: l.productId, quantity: l.quantity })),
           ...(cart.discount ? { discount: cart.discount } : {}),
+          ...(cart.customer ? { customerId: cart.customer.id } : {}),
+          ...(cart.promoCode && !promo?.error ? { promoCode: cart.promoCode } : {}),
           payments: payments
             .filter((p) => p.amount)
             .map((p) => ({ method: p.method, amount: p.amount, ...(p.reference ? { reference: p.reference } : {}) })),
@@ -61,8 +144,10 @@ export function PosPage() {
       });
       setReceipt(sale);
       dispatch({ type: 'clear' });
-      setPayments([{ method: 'CASH', amount: '', reference: '' }]);
+      setPromoInput('');
+      setPayments([newPay()]);
       products.reload();
+      searchRef.current?.focus();
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -84,15 +169,33 @@ export function PosPage() {
 
   return (
     <>
-      <PageHeader title="Checkout" subtitle="Tap a product to add it to the cart" />
+      <PageHeader
+        title="Checkout"
+        subtitle="Scan a barcode and press Enter, or tap a product"
+        actions={
+          <>
+            <button className="btn btn-ghost btn-sm" onClick={() => setShowHeld(true)}>
+              Held carts{held.data?.length ? ` (${held.data.length})` : ''}
+            </button>
+            <button className="btn btn-ghost btn-sm" disabled={cart.lines.length === 0} onClick={hold}>
+              Hold cart
+            </button>
+          </>
+        }
+      />
       <div className="pos">
         <section className="pos-catalog">
           <div className="row filters">
             <input
+              ref={searchRef}
               type="search"
               placeholder="Search name, SKU or scan barcode…"
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => {
+                setSearch(e.target.value);
+                setNotice(null);
+              }}
+              onKeyDown={onSearchKey}
               autoFocus
             />
             <select value={categoryId} onChange={(e) => setCategoryId(e.target.value)} aria-label="Category">
@@ -102,6 +205,7 @@ export function PosPage() {
               ))}
             </select>
           </div>
+          {notice && <p className="muted small">{notice}</p>}
           <ErrorBanner error={products.error} onRetry={products.reload} />
           {products.loading && !products.data ? (
             <Spinner />
@@ -110,14 +214,9 @@ export function PosPage() {
           ) : (
             <div className="product-grid">
               {products.data?.map((p) => (
-                <button
-                  key={p.id}
-                  className="product-tile"
-                  disabled={p.stock < 1}
-                  onClick={() => dispatch({ type: 'add', product: p })}
-                >
+                <button key={p.id} className="product-tile" disabled={p.stock < 1} onClick={() => dispatch({ type: 'add', product: p })}>
                   <span className="tile-name">{p.name}</span>
-                  <span className="muted small">{p.sku}</span>
+                  <span className="muted small">{p.sku}{p.taxExempt ? ' · VAT exempt' : ''}</span>
                   <span className="tile-price">{formatMoney(p.price, currency)}</span>
                   <span className={`badge ${p.stock <= p.lowStockLevel ? 'badge-warn' : ''}`}>
                     {p.stock < 1 ? 'Out of stock' : `${p.stock} in stock`}
@@ -129,6 +228,16 @@ export function PosPage() {
         </section>
 
         <aside className="card pos-cart">
+          <CustomerPicker
+            customer={cart.customer}
+            onChange={(c) => {
+              dispatch({ type: 'setCustomer', customer: c });
+              if (!c) {
+                const left = payments.filter((p) => p.method !== 'STORE_CREDIT' && p.method !== 'ACCOUNT');
+                setPayments(left.length ? left : [newPay()]);
+              }
+            }}
+          />
           <h2>Cart</h2>
           {cart.lines.length === 0 ? (
             <Empty title="Cart is empty" />
@@ -138,7 +247,7 @@ export function PosPage() {
                 <li key={l.productId}>
                   <div>
                     <strong>{l.name}</strong>
-                    <small className="muted">{formatMoney(l.unitPrice, currency)} each</small>
+                    <small className="muted">{formatMoney(l.unitPrice, currency)} each{l.taxExempt ? ' · no VAT' : ''}</small>
                   </div>
                   <div className="qty">
                     <button className="btn btn-ghost btn-sm" onClick={() => dispatch({ type: 'setQty', productId: l.productId, quantity: l.quantity - 1 })} aria-label="Less">−</button>
@@ -158,20 +267,38 @@ export function PosPage() {
             </ul>
           )}
 
-          <label className="inline">
-            Discount ({currency})
-            <input
-              inputMode="decimal"
-              placeholder="0.00"
-              value={cart.discount}
-              onChange={(e) => dispatch({ type: 'setDiscount', discount: e.target.value.replace(/[^\d.]/g, '') })}
-            />
-          </label>
+          <div className="grid-2 tight">
+            <label className="inline">
+              Discount
+              <input
+                inputMode="decimal"
+                placeholder="0.00"
+                value={cart.discount}
+                onChange={(e) => dispatch({ type: 'setDiscount', discount: e.target.value.replace(/[^\d.]/g, '') })}
+              />
+            </label>
+            <form
+              className="inline"
+              onSubmit={(e) => {
+                e.preventDefault();
+                dispatch({ type: 'setPromo', code: promoInput });
+              }}
+            >
+              <input placeholder="Promo code" value={promoInput} onChange={(e) => setPromoInput(e.target.value.toUpperCase())} aria-label="Promo code" />
+              {cart.promoCode ? (
+                <button type="button" className="btn btn-ghost btn-sm" onClick={() => { dispatch({ type: 'setPromo', code: '' }); setPromoInput(''); }}>✕</button>
+              ) : (
+                <button className="btn btn-ghost btn-sm" disabled={!promoInput.trim()}>Apply</button>
+              )}
+            </form>
+          </div>
+          {promo?.error && <p className="text-bad small">{promo.error}</p>}
 
           <dl className="kv totals">
             <dt>Subtotal</dt><dd>{formatMoney(preview.subtotal, currency)}</dd>
-            <dt>Discount</dt><dd>−{formatMoney(preview.discount, currency)}</dd>
-            <dt>VAT {settings.data?.pricesIncludeTax !== false ? '(included)' : ''}</dt><dd>{formatMoney(preview.tax, currency)}</dd>
+            {toCents(preview.manualDiscount) > 0 && (<><dt>Discount</dt><dd>−{formatMoney(preview.manualDiscount, currency)}</dd></>)}
+            {toCents(preview.promoDiscount) > 0 && (<><dt>Promo {cart.promoCode}</dt><dd>−{formatMoney(preview.promoDiscount, currency)}</dd></>)}
+            <dt>VAT {incl ? '(included)' : ''}</dt><dd>{formatMoney(preview.tax, currency)}</dd>
             <dt className="grand">Total</dt><dd className="grand">{formatMoney(preview.total, currency)}</dd>
           </dl>
 
@@ -179,13 +306,13 @@ export function PosPage() {
           {payments.map((p, i) => (
             <div key={i} className="pay-line">
               <select value={p.method} onChange={(e) => setPay(i, { method: e.target.value as PaymentMethod })} aria-label="Method">
-                {(['CASH', 'MOBILE_MONEY', 'CARD'] as const).map((m) => (
+                {methods.map((m) => (
                   <option key={m} value={m}>{methodLabel[m]}</option>
                 ))}
               </select>
               <input inputMode="decimal" placeholder="Amount" value={p.amount} onChange={(e) => setPay(i, { amount: e.target.value.replace(/[^\d.]/g, '') })} aria-label="Amount" />
-              {p.method !== 'CASH' && (
-                <input placeholder={p.method === 'MOBILE_MONEY' ? 'M-Pesa code' : 'Slip no.'} value={p.reference} onChange={(e) => setPay(i, { reference: e.target.value })} aria-label="Reference" />
+              {REF_HINT[p.method] && (
+                <input placeholder={REF_HINT[p.method]} value={p.reference} onChange={(e) => setPay(i, { reference: e.target.value })} aria-label="Reference" />
               )}
               {payments.length > 1 && (
                 <button className="btn btn-ghost btn-sm" onClick={() => setPayments(payments.filter((_, idx) => idx !== i))} aria-label="Remove payment">✕</button>
@@ -196,8 +323,8 @@ export function PosPage() {
             <button className="btn btn-ghost btn-sm" onClick={() => setPay(payments.length - 1, { amount: fromCents(Math.max(0, remaining + (payments.at(-1)?.amount ? toCents(payments.at(-1)!.amount) : 0))) })}>
               Exact amount
             </button>
-            {payments.length < 3 && (
-              <button className="btn btn-ghost btn-sm" onClick={() => setPayments([...payments, { method: 'MOBILE_MONEY', amount: '', reference: '' }])}>
+            {payments.length < 4 && (
+              <button className="btn btn-ghost btn-sm" onClick={() => setPayments([...payments, newPay('MOBILE_MONEY')])}>
                 Split payment
               </button>
             )}
@@ -211,28 +338,142 @@ export function PosPage() {
             {busy ? 'Processing…' : `Charge ${formatMoney(preview.total, currency)}`}
           </button>
           {cart.lines.length > 0 && (
-            <button className="btn btn-ghost btn-block" onClick={() => dispatch({ type: 'clear' })}>Clear cart</button>
+            <button className="btn btn-ghost btn-block" onClick={() => { dispatch({ type: 'clear' }); setPromoInput(''); }}>Clear cart</button>
           )}
         </aside>
       </div>
 
+      {showHeld && (
+        <Modal title="Held carts" onClose={() => setShowHeld(false)}>
+          {held.data?.length === 0 ? (
+            <Empty title="No carts on hold" />
+          ) : (
+            <ul className="list">
+              {held.data?.map((h) => (
+                <li key={h.id}>
+                  <span>
+                    <strong>{h.label}</strong>
+                    <small className="muted"> · {h.payload.lines.length} item(s) · {formatDate(h.createdAt)}</small>
+                  </span>
+                  <span className="row">
+                    <button className="btn btn-primary btn-sm" onClick={() => resume(h)}>Resume</button>
+                    <button className="btn btn-ghost btn-sm" onClick={() => discard(h)}>Discard</button>
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </Modal>
+      )}
       {receipt && <Receipt sale={receipt} storeName={settings.data?.storeName ?? 'Hufan'} onClose={() => setReceipt(null)} />}
     </>
   );
 }
 
+/** Find or quickly add the customer for loyalty, store credit and account sales. */
+function CustomerPicker({ customer, onChange }: { customer: CartCustomer | null; onChange: (c: CartCustomer | null) => void }) {
+  const [term, setTerm] = useState('');
+  const [results, setResults] = useState<Customer[]>([]);
+  const [adding, setAdding] = useState(false);
+  const [form, setForm] = useState({ name: '', phone: '' });
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (term.trim().length < 2) {
+      setResults([]);
+      return;
+    }
+    const t = setTimeout(() => {
+      api<Customer[]>(`/customers${qs({ search: term.trim() })}`).then(setResults).catch(() => setResults([]));
+    }, 250);
+    return () => clearTimeout(t);
+  }, [term]);
+
+  const pick = (c: Customer) => {
+    onChange({ id: c.id, name: c.name, storeCredit: c.storeCredit, balance: c.balance, creditLimit: c.creditLimit, loyaltyPoints: c.loyaltyPoints });
+    setTerm('');
+    setResults([]);
+  };
+
+  const add = async () => {
+    setError(null);
+    try {
+      const c = await api<Customer>('/customers', {
+        method: 'POST',
+        body: { name: form.name.trim(), ...(form.phone.trim() ? { phone: form.phone.trim() } : {}) },
+      });
+      pick(c);
+      setAdding(false);
+      setForm({ name: '', phone: '' });
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+
+  if (customer) {
+    return (
+      <div className="customer-chip">
+        <div>
+          <strong>{customer.name}</strong>
+          <small className="muted">
+            {customer.loyaltyPoints} pts
+            {toCents(customer.storeCredit) > 0 && ` · credit ${formatMoney(customer.storeCredit)}`}
+            {toCents(customer.creditLimit) > 0 && ` · owes ${formatMoney(customer.balance)} of ${formatMoney(customer.creditLimit)}`}
+          </small>
+        </div>
+        <button className="btn btn-ghost btn-sm" onClick={() => onChange(null)} aria-label="Remove customer">✕</button>
+      </div>
+    );
+  }
+  return (
+    <div className="customer-picker">
+      <div className="row">
+        <input type="search" placeholder="Customer (name or phone), optional" value={term} onChange={(e) => setTerm(e.target.value)} aria-label="Find customer" />
+        <button className="btn btn-ghost btn-sm" onClick={() => setAdding((a) => !a)}>{adding ? 'Cancel' : '+ New'}</button>
+      </div>
+      {results.length > 0 && (
+        <ul className="dropdown">
+          {results.slice(0, 6).map((c) => (
+            <li key={c.id}>
+              <button className="link" onClick={() => pick(c)}>{c.name}</button> <small className="muted">{c.phone ?? ''}</small>
+            </li>
+          ))}
+        </ul>
+      )}
+      {adding && (
+        <div className="row">
+          <input placeholder="Name" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
+          <input placeholder="Phone" value={form.phone} onChange={(e) => setForm({ ...form, phone: e.target.value })} />
+          <button className="btn btn-primary btn-sm" disabled={form.name.trim().length < 2} onClick={add}>Add</button>
+        </div>
+      )}
+      <ErrorBanner error={error} />
+    </div>
+  );
+}
+
 export function Receipt({ sale, storeName, onClose }: { sale: Sale; storeName: string; onClose: () => void }) {
   const c = sale.currency;
+  const manual = toCents(sale.discount) - toCents(sale.promoDiscount ?? '0');
   return (
     <Modal title={`Receipt ${sale.receiptNo}`} onClose={onClose}>
       <div className="receipt">
-        <p className="center"><strong>{storeName}</strong><br /><small className="muted">{formatDate(sale.createdAt)} · {sale.createdBy.name}</small></p>
+        <p className="center">
+          <strong>{storeName}</strong>
+          <br />
+          <small className="muted">{formatDate(sale.createdAt)} · {sale.createdBy.name}</small>
+          {sale.customer && (<><br /><small>Customer: {sale.customer.name}</small></>)}
+        </p>
         {sale.status === 'VOIDED' && <p className="badge badge-bad">VOIDED: {sale.voidReason}</p>}
         <table>
           <tbody>
             {sale.items.map((i) => (
               <tr key={i.id}>
-                <td>{i.quantity} × {i.productName}</td>
+                <td>
+                  {i.quantity} × {i.productName}
+                  {i.taxExempt && <small className="muted"> (E)</small>}
+                  {i.refundedQty > 0 && <small className="text-bad"> · {i.refundedQty} returned</small>}
+                </td>
                 <td className="num">{formatMoney(i.lineTotal, c)}</td>
               </tr>
             ))}
@@ -240,14 +481,27 @@ export function Receipt({ sale, storeName, onClose }: { sale: Sale; storeName: s
         </table>
         <dl className="kv totals">
           <dt>Subtotal</dt><dd>{formatMoney(sale.subtotal, c)}</dd>
-          {toCents(sale.discount) > 0 && (<><dt>Discount</dt><dd>−{formatMoney(sale.discount, c)}</dd></>)}
-          <dt>VAT</dt><dd>{formatMoney(sale.taxAmount, c)}</dd>
+          {manual > 0 && (<><dt>Discount</dt><dd>−{formatMoney(fromCents(manual), c)}</dd></>)}
+          {toCents(sale.promoDiscount ?? '0') > 0 && (<><dt>Promo {sale.promotion?.code}</dt><dd>−{formatMoney(sale.promoDiscount, c)}</dd></>)}
+          <dt>VAT 16%</dt><dd>{formatMoney(sale.taxAmount, c)}</dd>
           <dt className="grand">Total</dt><dd className="grand">{formatMoney(sale.total, c)}</dd>
           {sale.payments.map((p) => (
             <Fragment key={p.id}><dt>{methodLabel[p.method]}{p.reference ? ` (${p.reference})` : ''}</dt><dd>{formatMoney(p.amount, c)}</dd></Fragment>
           ))}
           <dt>Change</dt><dd>{formatMoney(sale.changeDue, c)}</dd>
+          {sale.loyaltyEarned > 0 && (<><dt>Points earned</dt><dd>{sale.loyaltyEarned}</dd></>)}
         </dl>
+        {sale.refunds?.length > 0 && (
+          <div className="stack">
+            <strong>Returns</strong>
+            {sale.refunds.map((r) => (
+              <small key={r.id}>
+                {r.creditNoteNo} · {formatDate(r.createdAt)} · {methodLabel[r.method]} · −{formatMoney(r.amount, c)} · {r.reason}
+              </small>
+            ))}
+          </div>
+        )}
+        <p className="center muted small">(E) = VAT exempt. Thank you for shopping with Hufan.</p>
         <div className="row no-print">
           <button className="btn btn-primary" onClick={() => window.print()}>Print</button>
           <button className="btn btn-ghost" onClick={onClose}>Close</button>
