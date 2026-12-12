@@ -1,4 +1,4 @@
-﻿// Pure money maths for the POS. No database, no Nest: easy to unit test.
+// Pure money maths for the POS. No database, no Nest: easy to unit test.
 // Every amount is a Decimal and is rounded to 2 places with ROUND_HALF_UP.
 import { Decimal } from 'decimal.js';
 
@@ -16,6 +16,8 @@ export interface PricingLineInput {
   unitPrice: MoneyInput;
   quantity: number;
   lineDiscount?: MoneyInput;
+  /** Zero-rated or exempt: no VAT on this line. */
+  taxExempt?: boolean;
 }
 
 export interface PricingInput {
@@ -31,6 +33,7 @@ export interface PricedLine {
   gross: Decimal;
   lineDiscount: Decimal;
   lineTotal: Decimal;
+  taxExempt: boolean;
 }
 
 export interface SaleTotals {
@@ -79,6 +82,7 @@ export function calculateSaleTotals(input: PricingInput): SaleTotals {
       gross,
       lineDiscount,
       lineTotal: gross.minus(lineDiscount),
+      taxExempt: line.taxExempt ?? false,
     };
   });
 
@@ -89,23 +93,72 @@ export function calculateSaleTotals(input: PricingInput): SaleTotals {
   }
   const afterDiscount = subtotal.minus(discount);
 
+  // Only taxable lines carry VAT; the sale discount is shared out in proportion.
+  const taxableSubtotal = lines
+    .filter((l) => !l.taxExempt)
+    .reduce((sum, l) => sum.plus(l.lineTotal), new Decimal(0));
+  const taxableDiscount = subtotal.isZero()
+    ? new Decimal(0)
+    : round2(discount.times(taxableSubtotal).dividedBy(subtotal));
+  const taxableBase = taxableSubtotal.minus(taxableDiscount);
+
   let total: Decimal;
   let taxAmount: Decimal;
   let netAmount: Decimal;
   if (input.pricesIncludeTax) {
     total = afterDiscount;
-    taxAmount = round2(total.times(rate).dividedBy(rate.plus(1)));
+    taxAmount = round2(taxableBase.times(rate).dividedBy(rate.plus(1)));
     netAmount = total.minus(taxAmount);
   } else {
     netAmount = afterDiscount;
-    taxAmount = round2(netAmount.times(rate));
+    taxAmount = round2(taxableBase.times(rate));
     total = netAmount.plus(taxAmount);
   }
 
   return { lines, subtotal, discount, taxAmount, netAmount, total };
 }
 
-export type TenderMethod = 'CASH' | 'CARD' | 'MOBILE_MONEY';
+export type TenderMethod = 'CASH' | 'CARD' | 'MOBILE_MONEY' | 'BANK_TRANSFER' | 'STORE_CREDIT' | 'ACCOUNT';
+
+/** Percent (10 = 10%) or fixed amount promotion, capped at what is left to discount. */
+export function promotionDiscount(
+  type: 'PERCENT' | 'AMOUNT',
+  value: MoneyInput,
+  subtotal: Decimal,
+  alreadyDiscounted: Decimal,
+): Decimal {
+  const room = Decimal.max(subtotal.minus(alreadyDiscounted), 0);
+  const raw = type === 'PERCENT' ? round2(subtotal.times(value).dividedBy(100)) : round2(toDecimal(value));
+  return Decimal.min(raw, room);
+}
+
+/**
+ * Refund value for `quantity` units of a sale line, after its share of the sale discount.
+ * The last units refunded take whatever is left, so rounding never drifts.
+ */
+export function refundLineAmount(input: {
+  lineTotal: MoneyInput;
+  lineQuantity: number;
+  saleSubtotal: MoneyInput;
+  saleDiscount: MoneyInput;
+  alreadyRefundedQty: number;
+  alreadyRefundedAmount: MoneyInput;
+  quantity: number;
+}): Decimal {
+  const subtotal = toDecimal(input.saleSubtotal);
+  const lineTotal = toDecimal(input.lineTotal);
+  const lineNet = subtotal.isZero()
+    ? lineTotal
+    : round2(lineTotal.minus(toDecimal(input.saleDiscount).times(lineTotal).dividedBy(subtotal)));
+  if (input.alreadyRefundedQty + input.quantity >= input.lineQuantity) {
+    return lineNet.minus(input.alreadyRefundedAmount);
+  }
+  return round2(lineNet.times(input.quantity).dividedBy(input.lineQuantity));
+}
+
+/** VAT inside a tax-inclusive amount. */
+export const vatInside = (amount: Decimal, rate: MoneyInput) =>
+  round2(amount.times(rate).dividedBy(toDecimal(rate).plus(1)));
 
 export interface TenderInput {
   method: TenderMethod;
@@ -150,6 +203,9 @@ export interface CashCountInput {
   cashReceived: MoneyInput;
   changeGiven: MoneyInput;
   tillExpenses: MoneyInput;
+  cashRefunds?: MoneyInput;
+  payIns?: MoneyInput;
+  drops?: MoneyInput;
   countedCash: MoneyInput;
 }
 
@@ -159,7 +215,10 @@ export function cashSessionVariance(input: CashCountInput) {
     toDecimal(input.openingFloat)
       .plus(input.cashReceived)
       .minus(input.changeGiven)
-      .minus(input.tillExpenses),
+      .minus(input.tillExpenses)
+      .minus(input.cashRefunds ?? 0)
+      .plus(input.payIns ?? 0)
+      .minus(input.drops ?? 0),
   );
   const countedCash = round2(toDecimal(input.countedCash));
   return { expectedCash, countedCash, variance: countedCash.minus(expectedCash) };

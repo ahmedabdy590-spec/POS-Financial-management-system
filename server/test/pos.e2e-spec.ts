@@ -24,6 +24,13 @@ describe.skipIf(!TEST_DB)('Hufan POS (e2e)', () => {
   const checkout = (body: object, who: keyof typeof tokens = 'cashier') =>
     api().post('/api/sales/checkout').set(as(who)).send(body);
 
+  /** Empties every table except the chart of accounts (created at start-up) and Prisma's own. */
+  async function wipe() {
+    const tables = await prisma.$queryRaw<{ tablename: string }[]>`
+      SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename NOT IN ('_prisma_migrations', 'Account')`;
+    await prisma.$executeRawUnsafe(`TRUNCATE ${tables.map((t) => `"${t.tablename}"`).join(',')} CASCADE`);
+  }
+
   beforeAll(async () => {
     process.env.DATABASE_URL = TEST_DB;
     process.env.JWT_SECRET ??= 'e2e-test-secret-that-is-at-least-32-characters';
@@ -37,9 +44,7 @@ describe.skipIf(!TEST_DB)('Hufan POS (e2e)', () => {
     await app.init();
     prisma = app.get(PrismaService);
 
-    await prisma.$executeRawUnsafe(
-      'TRUNCATE "Payment","SaleItem","InventoryMovement","Sale","Expense","CashSession","Product","Category","Customer","User" CASCADE',
-    );
+    await wipe();
     const hash = await bcrypt.hash(PASSWORD, 4);
     await prisma.user.createMany({
       data: [
@@ -208,8 +213,9 @@ describe.skipIf(!TEST_DB)('Hufan POS (e2e)', () => {
 
   describe('expenses, cash session and reports', () => {
     it('records an expense and totals it', async () => {
-      await api().post('/api/expenses').set(as('owner')).send({ category: 'Rent', amount: '15000.50' }).expect(201);
-      await api().post('/api/expenses').set(as('owner')).send({ category: 'Utilities', amount: '2499.50' }).expect(201);
+      await api().post('/api/expenses').set(as('owner')).send({ accountCode: '6000', amount: '15000.50' }).expect(201);
+      await api().post('/api/expenses').set(as('owner')).send({ accountCode: '6010', amount: '2499.50', paidWith: 'BANK' }).expect(201);
+      await api().post('/api/expenses').set(as('owner')).send({ accountCode: '4000', amount: '1' }).expect(400);
       const res = await api().get('/api/expenses').set(as('owner')).expect(200);
       expect(res.body.total).toBe('17500.00');
     });
@@ -237,6 +243,284 @@ describe.skipIf(!TEST_DB)('Hufan POS (e2e)', () => {
         netProfit: '-17200.00',
       });
       expect(res.body.paymentsByMethod.MOBILE_MONEY).toBe('1160.00');
+    });
+  });
+
+  describe('ledger after the first trading day', () => {
+    it('keeps the books balanced and posts the till shortage', async () => {
+      const tb = await api().get('/api/accounting/trial-balance').set(as('owner')).expect(200);
+      expect(tb.body.balanced).toBe(true);
+      const ledger = await api().get('/api/accounting/ledger/5200').set(as('owner')).expect(200);
+      expect(ledger.body.closingBalance).toBe('50.00');
+      const pl = await api().get('/api/accounting/profit-and-loss').set(as('owner')).expect(200);
+      expect(pl.body.revenue.grossSales).toBe('1000.00');
+      expect(pl.body.netProfit).toBe(String((1000 - 700 - 50 - 17500).toFixed(2)));
+    });
+  });
+
+  describe('returns, promos, credit, loyalty and purchasing', () => {
+    let customerId = '';
+    let promoSaleId = '';
+    let supplierId = '';
+    let poId = '';
+    let rentExpenseId = '';
+
+    it('opens a new shift and sets up a business customer with credit', async () => {
+      const s = await api().post('/api/cash-sessions/open').set(as('cashier')).send({ openingFloat: '2000' }).expect(201);
+      sessionId = s.body.id;
+      const c = await api()
+        .post('/api/customers')
+        .set(as('cashier'))
+        .send({ name: 'Demo Robotics Club', phone: '+254700000001', type: 'BUSINESS', kraPin: 'P051234567X' })
+        .expect(201);
+      customerId = c.body.id;
+      await api().patch(`/api/customers/${customerId}/credit-limit`).set(as('cashier')).send({ creditLimit: '5000' }).expect(403);
+      await api().patch(`/api/customers/${customerId}/credit-limit`).set(as('owner')).send({ creditLimit: '2000' }).expect(200);
+    });
+
+    it('applies a promo code once and sells on account', async () => {
+      await api()
+        .post('/api/promotions')
+        .set(as('owner'))
+        .send({ code: 'tenoff', type: 'PERCENT', value: '10', minSpend: '1000', usageLimit: 1 })
+        .expect(201);
+      const check = await api().post('/api/promotions/check').set(as('cashier')).send({ code: 'TENOFF', subtotal: '1160' }).expect(200);
+      expect(check.body.discount).toBe('116.00');
+
+      const res = await checkout({
+        idempotencyKey: randomUUID(),
+        items: [{ productId, quantity: 1 }],
+        customerId,
+        promoCode: 'tenoff',
+        payments: [{ method: 'ACCOUNT', amount: '1044' }],
+      }).expect(201);
+      promoSaleId = res.body.id;
+      expect(res.body).toMatchObject({ total: '1044', taxAmount: '144', promoDiscount: '116', loyaltyEarned: 10 });
+
+      await checkout({
+        idempotencyKey: randomUUID(),
+        items: [{ productId, quantity: 1 }],
+        promoCode: 'TENOFF',
+        payments: [{ method: 'CASH', amount: '1160' }],
+      }).expect(400);
+    });
+
+    it('blocks a cashier discount above their limit and a sale above the credit limit', async () => {
+      const big = await checkout({
+        idempotencyKey: randomUUID(),
+        items: [{ productId, quantity: 1 }],
+        discount: '500',
+        payments: [{ method: 'CASH', amount: '660' }],
+      }).expect(403);
+      expect(big.body.message).toContain('limit');
+      const over = await checkout({
+        idempotencyKey: randomUUID(),
+        items: [{ productId, quantity: 1 }],
+        customerId,
+        payments: [{ method: 'ACCOUNT', amount: '1160' }],
+      }).expect(400);
+      expect(over.body.message).toContain('credit limit');
+    });
+
+    it('takes a customer payment against their account', async () => {
+      await api().post(`/api/customers/${customerId}/payments`).set(as('owner')).send({ amount: '2000', method: 'MOBILE_MONEY' }).expect(400);
+      await api().post(`/api/customers/${customerId}/payments`).set(as('owner')).send({ amount: '1044', method: 'MOBILE_MONEY', reference: 'SAB12CD34' }).expect(201);
+      const c = await api().get(`/api/customers/${customerId}`).set(as('owner')).expect(200);
+      expect(c.body).toMatchObject({ balance: '0', loyaltyPoints: 10 });
+    });
+
+    it('refunds an item to store credit with a credit note and restocks it', async () => {
+      const sale = await api().get(`/api/sales/${promoSaleId}`).set(as('owner')).expect(200);
+      const itemId = sale.body.items[0].id;
+      const before = await prisma.product.findUniqueOrThrow({ where: { id: productId } });
+      await api()
+        .post(`/api/sales/${promoSaleId}/refunds`)
+        .set(as('cashier'))
+        .send({ items: [{ saleItemId: itemId, quantity: 1, restock: true }], method: 'STORE_CREDIT', reason: 'Wrong model' })
+        .expect(403);
+      const res = await api()
+        .post(`/api/sales/${promoSaleId}/refunds`)
+        .set(as('owner'))
+        .send({ items: [{ saleItemId: itemId, quantity: 1, restock: true }], method: 'STORE_CREDIT', reason: 'Wrong model' })
+        .expect(201);
+      expect(res.body).toMatchObject({ amount: '1044', taxAmount: '144' });
+      expect(res.body.creditNoteNo).toMatch(/^CN-\d{6}$/);
+      const after = await prisma.product.findUniqueOrThrow({ where: { id: productId } });
+      expect(after.stock).toBe(before.stock + 1);
+      const c = await prisma.customer.findUniqueOrThrow({ where: { id: customerId } });
+      expect(c.storeCredit.toString()).toBe('1044');
+      expect(c.loyaltyPoints).toBe(0);
+      await api()
+        .post(`/api/sales/${promoSaleId}/refunds`)
+        .set(as('owner'))
+        .send({ items: [{ saleItemId: itemId, quantity: 1, restock: true }], method: 'CASH', reason: 'Again' })
+        .expect(400);
+      await api().post(`/api/sales/${promoSaleId}/void`).set(as('owner')).send({ reason: 'not allowed now' }).expect(400);
+    });
+
+    it('spends store credit at the till and redeems loyalty points', async () => {
+      const res = await checkout({
+        idempotencyKey: randomUUID(),
+        items: [{ productId, quantity: 1 }],
+        customerId,
+        payments: [
+          { method: 'STORE_CREDIT', amount: '1044' },
+          { method: 'CASH', amount: '116' },
+        ],
+      }).expect(201);
+      expect(res.body.loyaltyEarned).toBe(1);
+      await api().post(`/api/customers/${customerId}/redeem`).set(as('cashier')).send({ points: 5 }).expect(400);
+      const r = await api().post(`/api/customers/${customerId}/redeem`).set(as('cashier')).send({ points: 1 }).expect(200);
+      expect(r.body).toMatchObject({ loyaltyPoints: 0, storeCredit: '1' });
+    });
+
+    it('parks and resumes a held cart', async () => {
+      const held = await api()
+        .post('/api/held-carts')
+        .set(as('cashier'))
+        .send({ label: 'Customer in blue', payload: { lines: [{ productId, quantity: 2 }] } })
+        .expect(201);
+      expect((await api().get('/api/held-carts').set(as('cashier')).expect(200)).body).toHaveLength(1);
+      await api().delete(`/api/held-carts/${held.body.id}`).set(as('owner')).expect(404);
+      const resumed = await api().delete(`/api/held-carts/${held.body.id}`).set(as('cashier')).expect(200);
+      expect(resumed.body.payload.lines[0].quantity).toBe(2);
+      expect((await api().get('/api/held-carts').set(as('cashier')).expect(200)).body).toHaveLength(0);
+    });
+
+    it('records a cash drop and prints a Z-report', async () => {
+      await api().post('/api/cash-sessions/current/movements').set(as('cashier')).send({ type: 'DROP', amount: '999999', reason: 'too much' }).expect(400);
+      await api().post('/api/cash-sessions/current/movements').set(as('cashier')).send({ type: 'DROP', amount: '1000', reason: 'Bank deposit' }).expect(201);
+      const z = await api().get(`/api/cash-sessions/${sessionId}/z-report`).set(as('cashier')).expect(200);
+      expect(z.body.cash).toMatchObject({ openingFloat: '2000.00', cashSales: '116.00', drops: '1000.00', expectedCash: '1116.00' });
+      expect(z.body.sales.count).toBe(2);
+      expect(z.body.sales.refundsTotal).toBe('1044.00');
+    });
+
+    it('voids an expense instead of deleting it', async () => {
+      const list = await api().get('/api/expenses').set(as('owner')).expect(200);
+      rentExpenseId = list.body.expenses.find((e: { amount: string }) => e.amount === '15000.5').id;
+      await api().post(`/api/expenses/${rentExpenseId}/void`).set(as('owner')).send({ reason: 'Entered twice' }).expect(200);
+      await api().post(`/api/expenses/${rentExpenseId}/void`).set(as('owner')).send({ reason: 'Entered twice' }).expect(400);
+      const after = await api().get('/api/expenses').set(as('owner')).expect(200);
+      expect(after.body.total).toBe('2499.50');
+    });
+
+    it('orders from a supplier, receives part of it at a new cost, and pays the supplier', async () => {
+      const sup = await api().post('/api/purchasing/suppliers').set(as('owner')).send({ name: 'Demo Parts Ltd', vatRegistered: true }).expect(201);
+      supplierId = sup.body.id;
+      const po = await api()
+        .post('/api/purchasing/orders')
+        .set(as('owner'))
+        .send({ supplierId, items: [{ productId, quantity: 10, unitCost: '800' }] })
+        .expect(201);
+      poId = po.body.id;
+      expect(po.body.poNo).toMatch(/^PO-/);
+      await api().post(`/api/purchasing/orders/${poId}/send`).set(as('owner')).expect(200);
+
+      const before = await prisma.product.findUniqueOrThrow({ where: { id: productId } });
+      const grn = await api()
+        .post('/api/purchasing/receipts')
+        .set(as('owner'))
+        .send({ purchaseOrderId: poId, supplierInvoice: 'INV-77', items: [{ productId, quantity: 6, unitCost: '800' }] })
+        .expect(201);
+      expect(grn.body).toMatchObject({ netAmount: '4800', vatAmount: '768', total: '5568' });
+      const after = await prisma.product.findUniqueOrThrow({ where: { id: productId } });
+      expect(after.stock).toBe(before.stock + 6);
+      const expectedCost = ((before.stock * Number(before.cost) + 6 * 800) / (before.stock + 6)).toFixed(2);
+      expect(after.cost.toFixed(2)).toBe(expectedCost);
+
+      await api()
+        .post('/api/purchasing/receipts')
+        .set(as('owner'))
+        .send({ purchaseOrderId: poId, items: [{ productId, quantity: 5, unitCost: '800' }] })
+        .expect(400);
+      const orders = await api().get('/api/purchasing/orders').set(as('owner')).expect(200);
+      expect(orders.body[0].status).toBe('PARTIAL');
+
+      await api().post(`/api/purchasing/suppliers/${supplierId}/payments`).set(as('owner')).send({ amount: '9999', method: 'BANK' }).expect(400);
+      await api().post(`/api/purchasing/suppliers/${supplierId}/payments`).set(as('owner')).send({ amount: '5568', method: 'BANK', reference: 'EFT-1' }).expect(201);
+      const s = await api().get(`/api/purchasing/suppliers/${supplierId}`).set(as('owner')).expect(200);
+      expect(s.body.balance).toBe('0');
+    });
+
+    it('writes off damaged stock through an adjustment', async () => {
+      await api().post('/api/inventory/adjustments').set(as('owner')).send({ productId, type: 'PURCHASE', quantity: 5, reason: 'old way' }).expect(400);
+      await api().post('/api/inventory/adjustments').set(as('owner')).send({ productId, type: 'ADJUSTMENT', quantity: -1, reason: 'Dropped and broken' }).expect(201);
+      const reorder = await api().get('/api/purchasing/reorder').set(as('owner')).expect(200);
+      expect(Array.isArray(reorder.body)).toBe(true);
+    });
+  });
+
+  describe('accounting statements and audit trail', () => {
+    it('only accepts balanced manual journals, from the owner', async () => {
+      await api()
+        .post('/api/accounting/journals')
+        .set(as('owner'))
+        .send({ memo: 'Bad', lines: [{ accountCode: '3100', debit: '500' }, { accountCode: '1030', credit: '400' }] })
+        .expect(400);
+      await api()
+        .post('/api/accounting/journals')
+        .set(as('cashier'))
+        .send({ memo: 'Drawings', lines: [{ accountCode: '3100', debit: '500' }, { accountCode: '1030', credit: '500' }] })
+        .expect(403);
+      await api()
+        .post('/api/accounting/journals')
+        .set(as('owner'))
+        .send({ memo: 'Owner drawings', lines: [{ accountCode: '3100', debit: '500' }, { accountCode: '1030', credit: '500' }] })
+        .expect(201);
+    });
+
+    it('produces a balanced trial balance and balance sheet', async () => {
+      const tb = await api().get('/api/accounting/trial-balance').set(as('owner')).expect(200);
+      expect(tb.body.balanced).toBe(true);
+      expect(tb.body.totalDebit).toBe(tb.body.totalCredit);
+      const bs = await api().get('/api/accounting/balance-sheet').set(as('owner')).expect(200);
+      expect(bs.body.balanced).toBe(true);
+      expect(bs.body.totalAssets).toBe(bs.body.totalLiabilitiesAndEquity);
+    });
+
+    it('matches the Inventory account to stock on hand at cost', async () => {
+      const inv = await api().get('/api/accounting/ledger/1200').set(as('owner')).expect(200);
+      const products = await prisma.product.findMany();
+      const stockValue = products.reduce((s, p) => s + p.stock * Number(p.cost), 0);
+      // Weighted-average rounding can leave a few cents.
+      expect(Math.abs(Number(inv.body.closingBalance) - stockValue)).toBeLessThan(1);
+    });
+
+    it('shows the P&L, cash flow and analytics', async () => {
+      const pl = await api().get('/api/accounting/profit-and-loss').set(as('owner')).expect(200);
+      expect(pl.body.disclaimer).toContain('not certified');
+      expect(Number(pl.body.revenue.returns)).toBe(900);
+      const cf = await api().get('/api/accounting/cash-flow').set(as('owner')).expect(200);
+      expect(cf.body.closingCash).toBe((Number(cf.body.openingCash) + Number(cf.body.netChange)).toFixed(2));
+      await api().get('/api/reports/analytics').set(as('owner')).expect(200);
+      await api().get('/api/accounting/profit-and-loss').set(as('cashier')).expect(403);
+    });
+
+    it('keeps an owner-only audit trail of sensitive actions', async () => {
+      await api().get('/api/audit').set(as('cashier')).expect(403);
+      const res = await api().get('/api/audit').set(as('owner')).expect(200);
+      const actions = new Set(res.body.map((a: { action: string }) => a.action));
+      for (const a of ['SALE_VOID', 'REFUND', 'EXPENSE_VOID', 'MANUAL_JOURNAL', 'CASH_SESSION_CLOSED', 'SUPPLIER_PAYMENT', 'CREDIT_LIMIT_CHANGE']) {
+        expect(actions.has(a)).toBe(true);
+      }
+    });
+  });
+
+  describe('upgrading an existing store', () => {
+    it('backfills the ledger from sales and stock recorded before accounting existed', async () => {
+      const { LedgerService } = await import('../src/accounting/ledger.service.js');
+      const ledger = app.get(LedgerService);
+      await prisma.journalLine.deleteMany();
+      await prisma.journalEntry.deleteMany();
+      // Pretend refunds, receipts and payments never happened (they did not exist before the upgrade).
+      await prisma.refundItem.deleteMany();
+      await prisma.refund.deleteMany();
+      await ledger.backfill();
+      const entries = await prisma.journalEntry.count();
+      expect(entries).toBeGreaterThan(0);
+      const tb = await api().get('/api/accounting/trial-balance').set(as('owner')).expect(200);
+      expect(tb.body.balanced).toBe(true);
     });
   });
 });

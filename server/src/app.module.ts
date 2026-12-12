@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
+import { AccountingModule } from './accounting/accounting.module.js';
 import { AppController } from './app.controller.js';
 import { AuthModule } from './auth/auth.module.js';
 import { CashSessionsModule } from './cash-sessions/cash-sessions.js';
@@ -8,6 +9,7 @@ import { posConfig } from './config/pos.config.js';
 import { CustomersModule } from './customers/customers.js';
 import { ExpensesModule } from './expenses/expenses.js';
 import { PrismaModule } from './prisma/prisma.module.js';
+import { PurchasingModule } from './purchasing/purchasing.js';
 import { ReportsModule } from './reports/reports.js';
 import { SalesModule } from './sales/sales.module.js';
 import { UsersModule } from './users/users.js';
@@ -29,6 +31,7 @@ function validateEnv(env: Record<string, unknown>) {
   imports: [
     ConfigModule.forRoot({ isGlobal: true, load: [posConfig], validate: validateEnv }),
     PrismaModule,
+    AccountingModule,
     AuthModule,
     UsersModule,
     CatalogModule,
@@ -36,6 +39,7 @@ function validateEnv(env: Record<string, unknown>) {
     ExpensesModule,
     CashSessionsModule,
     SalesModule,
+    PurchasingModule,
     ReportsModule,
   ],
   controllers: [AppController],

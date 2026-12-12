@@ -1,4 +1,4 @@
-﻿// Staff accounts: only the OWNER can create staff or change roles.
+// Staff accounts: only the OWNER can create staff or change roles.
 import {
   BadRequestException,
   Body,
@@ -15,6 +15,7 @@ import {
 import bcrypt from 'bcrypt';
 import { Transform } from 'class-transformer';
 import { IsBoolean, IsEmail, IsEnum, IsString, MaxLength, MinLength } from 'class-validator';
+import { AuditService } from '../accounting/audit.service.js';
 import { type AuthUser, CurrentUser, Roles } from '../common/auth-decorators.js';
 import { IsOmittable } from '../common/validators.js';
 import { Role } from '../generated/prisma/enums.js';
@@ -40,17 +41,20 @@ const select = { id: true, name: true, email: true, role: true, isActive: true, 
 
 @Injectable()
 export class UsersService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly audit: AuditService,
+  ) {}
 
   list() {
     return this.prisma.user.findMany({ select, orderBy: { createdAt: 'asc' } });
   }
 
-  async create(dto: CreateUserDto) {
+  async create(actor: AuthUser, dto: CreateUserDto) {
     if (await this.prisma.user.findUnique({ where: { email: dto.email } })) {
       throw new ConflictException('An account with this email already exists');
     }
-    return this.prisma.user.create({
+    const user = await this.prisma.user.create({
       data: {
         name: dto.name,
         email: dto.email,
@@ -59,13 +63,23 @@ export class UsersService {
       },
       select,
     });
+    await this.audit.log(this.prisma, { userId: actor.id, action: 'USER_CREATED', entity: 'User', entityId: user.id, details: { name: user.name, role: user.role } });
+    return user;
   }
 
   async update(actor: AuthUser, id: string, dto: UpdateUserDto) {
     if (actor.id === id && (dto.role !== undefined || dto.isActive === false)) {
       throw new BadRequestException('You cannot change your own role or deactivate yourself');
     }
-    return this.prisma.user.update({ where: { id }, data: dto, select });
+    const before = await this.prisma.user.findUniqueOrThrow({ where: { id }, select });
+    const user = await this.prisma.user.update({ where: { id }, data: dto, select });
+    if (dto.role !== undefined && dto.role !== before.role) {
+      await this.audit.log(this.prisma, { userId: actor.id, action: 'ROLE_CHANGE', entity: 'User', entityId: id, details: { name: user.name, from: before.role, to: user.role } });
+    }
+    if (dto.isActive !== undefined && dto.isActive !== before.isActive) {
+      await this.audit.log(this.prisma, { userId: actor.id, action: 'USER_STATUS', entity: 'User', entityId: id, details: { name: user.name, active: user.isActive } });
+    }
+    return user;
   }
 }
 
@@ -78,8 +92,8 @@ export class UsersController {
     return this.users.list();
   }
 
-  @Post() create(@Body() dto: CreateUserDto) {
-    return this.users.create(dto);
+  @Post() create(@CurrentUser() actor: AuthUser, @Body() dto: CreateUserDto) {
+    return this.users.create(actor, dto);
   }
 
   @Patch(':id')

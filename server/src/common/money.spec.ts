@@ -1,5 +1,14 @@
 import { Decimal } from 'decimal.js';
-import { calculateSaleTotals, cashSessionVariance, money, MoneyRuleError, settlePayments } from './money.js';
+import {
+  calculateSaleTotals,
+  cashSessionVariance,
+  money,
+  MoneyRuleError,
+  promotionDiscount,
+  refundLineAmount,
+  settlePayments,
+  vatInside,
+} from './money.js';
 
 const KE = { taxRate: '0.16', pricesIncludeTax: true };
 
@@ -114,6 +123,78 @@ describe('cashSessionVariance', () => {
 
   it('reports zero variance when the count matches', () => {
     const r = cashSessionVariance({ openingFloat: '1000', cashReceived: '0', changeGiven: '0', tillExpenses: '0', countedCash: '1000' });
+    expect(money(r.variance)).toBe('0.00');
+  });
+});
+
+describe('VAT-exempt items', () => {
+  it('charges VAT only on taxable lines', () => {
+    const t = calculateSaleTotals({
+      lines: [
+        { unitPrice: '1160', quantity: 1 },
+        { unitPrice: '500', quantity: 1, taxExempt: true },
+      ],
+      taxRate: '0.16',
+      pricesIncludeTax: true,
+    });
+    expect(money(t.total)).toBe('1660.00');
+    expect(money(t.taxAmount)).toBe('160.00');
+  });
+
+  it('shares a sale discount between taxable and exempt lines', () => {
+    const t = calculateSaleTotals({
+      lines: [
+        { unitPrice: '1160', quantity: 1 },
+        { unitPrice: '1160', quantity: 1, taxExempt: true },
+      ],
+      discount: '232',
+      taxRate: '0.16',
+      pricesIncludeTax: true,
+    });
+    // Taxable base 1160 - 116 = 1044 -> VAT 144
+    expect(money(t.taxAmount)).toBe('144.00');
+    expect(money(t.total)).toBe('2088.00');
+  });
+});
+
+describe('promotionDiscount', () => {
+  it('takes a percent of the subtotal', () => {
+    expect(money(promotionDiscount('PERCENT', '10', new Decimal('2500'), new Decimal(0)))).toBe('250.00');
+  });
+  it('never discounts more than is left', () => {
+    expect(money(promotionDiscount('AMOUNT', '500', new Decimal('600'), new Decimal('300')))).toBe('300.00');
+  });
+});
+
+describe('refundLineAmount', () => {
+  const line = { lineTotal: '3000', lineQuantity: 3, saleSubtotal: '3000', saleDiscount: '100' };
+  it('refunds each unit after its share of the sale discount', () => {
+    expect(money(refundLineAmount({ ...line, alreadyRefundedQty: 0, alreadyRefundedAmount: 0, quantity: 1 }))).toBe('966.67');
+  });
+  it('gives the last unit whatever remains, so totals never drift', () => {
+    expect(money(refundLineAmount({ ...line, alreadyRefundedQty: 2, alreadyRefundedAmount: '1933.34', quantity: 1 }))).toBe('966.66');
+  });
+});
+
+describe('vatInside', () => {
+  it('finds the 16% VAT inside a tax-inclusive amount', () => {
+    expect(money(vatInside(new Decimal('1160'), '0.16'))).toBe('160.00');
+  });
+});
+
+describe('cashSessionVariance with refunds, drops and pay-ins', () => {
+  it('includes every till movement', () => {
+    const r = cashSessionVariance({
+      openingFloat: '1000',
+      cashReceived: '10000',
+      changeGiven: '500',
+      tillExpenses: '200',
+      cashRefunds: '300',
+      payIns: '1000',
+      drops: '5000',
+      countedCash: '6000',
+    });
+    expect(money(r.expectedCash)).toBe('6000.00');
     expect(money(r.variance)).toBe('0.00');
   });
 });

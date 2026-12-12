@@ -1,4 +1,4 @@
-﻿import { CanActivate, ExecutionContext, ForbiddenException, Injectable } from '@nestjs/common';
+import { CanActivate, ExecutionContext, ForbiddenException, Injectable } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { AuthGuard } from '@nestjs/passport';
 import { type AuthUser, IS_PUBLIC_KEY, ROLES_KEY } from '../common/auth-decorators.js';
