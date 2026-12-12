@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from 'react';
+import { PaperRow, printPaper, ReceiptPaper } from '../components/ReceiptPaper';
 import { Empty, ErrorBanner, Modal, PageHeader, Spinner, useAsync } from '../components/ui';
 import { useAuth } from '../context/AuthContext';
 import { api, qs } from '../lib/api';
@@ -143,15 +144,30 @@ function RefundModal({ sale, onClose, onDone }: { sale: Sale; onClose: () => voi
     return (
       <Modal title={`Credit note ${done.creditNoteNo}`} onClose={onDone}>
         <div className="receipt">
-          <p className="center"><strong>Credit note {done.creditNoteNo}</strong><br /><small className="muted">Against {sale.receiptNo} · {formatDate(done.createdAt)}</small></p>
-          <dl className="kv totals">
-            <dt>Refunded by</dt><dd>{methodLabel[done.method]}</dd>
-            <dt>VAT included</dt><dd>{formatMoney(done.taxAmount, sale.currency)}</dd>
-            <dt className="grand">Refund total</dt><dd className="grand">{formatMoney(done.amount, sale.currency)}</dd>
-          </dl>
-          <p className="muted small">Reason: {done.reason}</p>
-          <div className="row no-print">
-            <button className="btn btn-primary" onClick={() => window.print()}>Print</button>
+          <ReceiptPaper
+            title="Credit note"
+            number={done.creditNoteNo}
+            footer={<span>Keep this credit note with your original receipt.</span>}
+          >
+            <section>
+              <PaperRow label="Date" value={formatDate(done.createdAt)} />
+              <PaperRow label="Original receipt" value={sale.receiptNo} />
+              {sale.customer && <PaperRow label="Customer" value={sale.customer.name} />}
+            </section>
+            <section>
+              {chosen.map((i) => (
+                <PaperRow key={i.id} label={i.productName} value={`× ${qty[i.id]}`} />
+              ))}
+            </section>
+            <section>
+              <PaperRow label="Refunded by" value={methodLabel[done.method]} />
+              <PaperRow label="VAT included" value={formatMoney(done.taxAmount, sale.currency)} />
+            </section>
+            <PaperRow grand label="Refund" value={formatMoney(done.amount, sale.currency)} />
+            <p className="paper-note">Reason: {done.reason}</p>
+          </ReceiptPaper>
+          <div className="row no-print receipt-actions">
+            <button className="btn btn-primary" onClick={printPaper}>Print</button>
             <button className="btn btn-ghost" onClick={onDone}>Done</button>
           </div>
         </div>

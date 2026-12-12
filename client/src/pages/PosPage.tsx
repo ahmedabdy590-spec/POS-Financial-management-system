@@ -1,5 +1,6 @@
-import { Fragment, useEffect, useMemo, useReducer, useRef, useState, type KeyboardEvent } from 'react';
+import { useEffect, useMemo, useReducer, useRef, useState, type KeyboardEvent } from 'react';
 import { Link } from 'react-router-dom';
+import { PaperRow, printPaper, ReceiptPaper } from '../components/ReceiptPaper';
 import { Empty, ErrorBanner, Modal, PageHeader, Spinner, useAsync } from '../components/ui';
 import { CART_KEY, cartPreview, cartReducer, cartSnapshot, loadCart, type CartCustomer } from '../context/cart';
 import { api, qs } from '../lib/api';
@@ -454,56 +455,70 @@ function CustomerPicker({ customer, onChange }: { customer: CartCustomer | null;
 
 export function Receipt({ sale, storeName, onClose }: { sale: Sale; storeName: string; onClose: () => void }) {
   const c = sale.currency;
-  const manual = toCents(sale.discount) - toCents(sale.promoDiscount ?? '0');
+  const promo = toCents(sale.promoDiscount ?? '0');
+  const manual = toCents(sale.discount) - promo;
+  const amount = (value: string) => formatMoney(value, '').trim();
+  const units = sale.items.reduce((n, i) => n + i.quantity, 0);
   return (
     <Modal title={`Receipt ${sale.receiptNo}`} onClose={onClose}>
       <div className="receipt">
-        <p className="center">
-          <strong>{storeName}</strong>
-          <br />
-          <small className="muted">{formatDate(sale.createdAt)} · {sale.createdBy.name}</small>
-          {sale.customer && (<><br /><small>Customer: {sale.customer.name}</small></>)}
-        </p>
-        {sale.status === 'VOIDED' && <p className="badge badge-bad">VOIDED: {sale.voidReason}</p>}
-        <table>
-          <tbody>
+        <ReceiptPaper
+          title="Sales receipt"
+          number={sale.receiptNo}
+          footer={
+            <>
+              <strong className="paper-thanks">Thank you for your business</strong>
+              <span>{storeName}</span>
+              {sale.items.some((i) => i.taxExempt) && <span>(E) = VAT exempt</span>}
+              <span>Keep this receipt for returns.</span>
+            </>
+          }
+        >
+          {sale.status === 'VOIDED' && <p className="paper-void">VOIDED{sale.voidReason ? `: ${sale.voidReason}` : ''}</p>}
+          <section>
+            <PaperRow label="Date" value={formatDate(sale.createdAt)} />
+            <PaperRow label="Served by" value={sale.createdBy.name} />
+            {sale.customer && <PaperRow label="Customer" value={sale.customer.name} />}
+          </section>
+          <section>
+            <div className="paper-row paper-colhead"><span>Item</span><span>{c}</span></div>
             {sale.items.map((i) => (
-              <tr key={i.id}>
-                <td>
-                  {i.quantity} × {i.productName}
-                  {i.taxExempt && <small className="muted"> (E)</small>}
-                  {i.refundedQty > 0 && <small className="text-bad"> · {i.refundedQty} returned</small>}
-                </td>
-                <td className="num">{formatMoney(i.lineTotal, c)}</td>
-              </tr>
+              <div className="paper-item" key={i.id}>
+                <strong>{i.productName}{i.taxExempt && ' (E)'}</strong>
+                <PaperRow label={`${i.quantity} × ${amount(i.unitPrice)}`} value={amount(i.lineTotal)} />
+                {toCents(i.lineDiscount) > 0 && <small>Includes {amount(i.lineDiscount)} off</small>}
+                {i.refundedQty > 0 && <small>{i.refundedQty} returned</small>}
+              </div>
             ))}
-          </tbody>
-        </table>
-        <dl className="kv totals">
-          <dt>Subtotal</dt><dd>{formatMoney(sale.subtotal, c)}</dd>
-          {manual > 0 && (<><dt>Discount</dt><dd>−{formatMoney(fromCents(manual), c)}</dd></>)}
-          {toCents(sale.promoDiscount ?? '0') > 0 && (<><dt>Promo {sale.promotion?.code}</dt><dd>−{formatMoney(sale.promoDiscount, c)}</dd></>)}
-          <dt>VAT 16%</dt><dd>{formatMoney(sale.taxAmount, c)}</dd>
-          <dt className="grand">Total</dt><dd className="grand">{formatMoney(sale.total, c)}</dd>
-          {sale.payments.map((p) => (
-            <Fragment key={p.id}><dt>{methodLabel[p.method]}{p.reference ? ` (${p.reference})` : ''}</dt><dd>{formatMoney(p.amount, c)}</dd></Fragment>
-          ))}
-          <dt>Change</dt><dd>{formatMoney(sale.changeDue, c)}</dd>
-          {sale.loyaltyEarned > 0 && (<><dt>Points earned</dt><dd>{sale.loyaltyEarned}</dd></>)}
-        </dl>
-        {sale.refunds?.length > 0 && (
-          <div className="stack">
-            <strong>Returns</strong>
-            {sale.refunds.map((r) => (
-              <small key={r.id}>
-                {r.creditNoteNo} · {formatDate(r.createdAt)} · {methodLabel[r.method]} · −{formatMoney(r.amount, c)} · {r.reason}
-              </small>
+          </section>
+          <section>
+            <PaperRow label={`Subtotal (${units} ${units === 1 ? 'item' : 'items'})`} value={amount(sale.subtotal)} />
+            {manual > 0 && <PaperRow label="Discount" value={`−${amount(fromCents(manual))}`} />}
+            {promo > 0 && <PaperRow label={`Promo ${sale.promotion?.code ?? ''}`} value={`−${amount(sale.promoDiscount)}`} />}
+            <PaperRow label="VAT 16% (included)" value={amount(sale.taxAmount)} />
+          </section>
+          <PaperRow grand label="Total" value={formatMoney(sale.total, c)} />
+          <section>
+            {sale.payments.map((p) => (
+              <PaperRow key={p.id} label={`${methodLabel[p.method]}${p.reference ? ` (${p.reference})` : ''}`} value={amount(p.amount)} />
             ))}
-          </div>
-        )}
-        <p className="center muted small">(E) = VAT exempt. Thank you for shopping with Hufan.</p>
-        <div className="row no-print">
-          <button className="btn btn-primary" onClick={() => window.print()}>Print</button>
+            <PaperRow label="Change" value={amount(sale.changeDue)} />
+            {sale.loyaltyEarned > 0 && <PaperRow label="Loyalty points earned" value={`+${sale.loyaltyEarned}`} />}
+          </section>
+          {sale.refunds?.length > 0 && (
+            <section>
+              <div className="paper-row paper-colhead"><span>Returns</span><span>{c}</span></div>
+              {sale.refunds.map((r) => (
+                <div className="paper-item" key={r.id}>
+                  <PaperRow label={`${r.creditNoteNo} · ${methodLabel[r.method]}`} value={`−${amount(r.amount)}`} />
+                  <small>{formatDate(r.createdAt)} · {r.reason}</small>
+                </div>
+              ))}
+            </section>
+          )}
+        </ReceiptPaper>
+        <div className="row no-print receipt-actions">
+          <button className="btn btn-primary" onClick={printPaper}>Print</button>
           <button className="btn btn-ghost" onClick={onClose}>Close</button>
         </div>
       </div>
